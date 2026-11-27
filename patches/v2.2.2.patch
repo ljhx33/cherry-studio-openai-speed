@@ -1,0 +1,1664 @@
+diff --git a/packages/provider-registry/src/creators/openai.ts b/packages/provider-registry/src/creators/openai.ts
+index b9a180b..e40ab58 100644
+--- a/packages/provider-registry/src/creators/openai.ts
++++ b/packages/provider-registry/src/creators/openai.ts
+@@ -77,6 +77,7 @@ export default defineCreator({
+   modelsDevProviders: ['openai'],
+   reasoningFamilies: [
+     { pattern: '^gpt-6[.-]1-sol(?:$|-)', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
++    { pattern: '^gpt-6[.-]2-sol(?:$|-)', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
+     { pattern: '^gpt-6-astra', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
+     { pattern: '^(?:o\\d|gpt).*deep[-_]?research', effort: ['medium'] },
+     { pattern: '^gpt-5[.-]1-codex-max', effort: ['medium', 'high', 'xhigh'] },
+diff --git a/packages/provider-registry/src/patterns/reasoning-families.gen.ts b/packages/provider-registry/src/patterns/reasoning-families.gen.ts
+index c68ff36..0e01008 100644
+--- a/packages/provider-registry/src/patterns/reasoning-families.gen.ts
++++ b/packages/provider-registry/src/patterns/reasoning-families.gen.ts
+@@ -232,6 +232,7 @@ export const REASONING_FAMILY_RULES: readonly ReasoningFamilyRule[] = [
+   { pattern: '^muse-glimmer' },
+   // openai
+   { pattern: '^gpt-6[.-]1-sol(?:$|-)', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
++  { pattern: '^gpt-6[.-]2-sol(?:$|-)', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
+   { pattern: '^gpt-6-astra', effort: ['low', 'medium', 'high', 'xhigh', 'max'] },
+   { pattern: '^(?:o\\d|gpt).*deep[-_]?research', effort: ['medium'] },
+   { pattern: '^gpt-5[.-]1-codex-max', effort: ['medium', 'high', 'xhigh'] },
+diff --git a/src/main/ai/runtime/aiSdk/Agent.ts b/src/main/ai/runtime/aiSdk/Agent.ts
+index 2a6ecab..f3f1da1 100644
+--- a/src/main/ai/runtime/aiSdk/Agent.ts
++++ b/src/main/ai/runtime/aiSdk/Agent.ts
+@@ -61,7 +61,7 @@ export class Agent<T extends AppProviderKey = AppProviderKey> {
+   private currentWriter?: WritableStreamDefaultWriter<UIMessageChunk>
+ 
+   constructor(public readonly params: AgentLoopParams<T>) {
+-    attachUsageObserver(this)
++    attachUsageObserver(this, params.options?.observeServiceTier)
+   }
+ 
+   /** Internal observer — composes ahead of caller hookParts via `composeHooks`. */
+diff --git a/src/main/ai/runtime/aiSdk/loop/types.ts b/src/main/ai/runtime/aiSdk/loop/types.ts
+index 1838b6f..e0b6fb0 100644
+--- a/src/main/ai/runtime/aiSdk/loop/types.ts
++++ b/src/main/ai/runtime/aiSdk/loop/types.ts
+@@ -84,6 +84,7 @@ export interface AgentOptions {
+   headers?: Record<string, string | undefined>
+ 
+   // Agent-specific
++  observeServiceTier?: boolean
+   toolChoice?: ToolChoice<ToolSet>
+   /** Dynamic subset of tools without changing the type. */
+   activeTools?: string[]
+diff --git a/src/main/ai/runtime/aiSdk/observers/__tests__/usage.test.ts b/src/main/ai/runtime/aiSdk/observers/__tests__/usage.test.ts
+index e343f68..8df5e43 100644
+--- a/src/main/ai/runtime/aiSdk/observers/__tests__/usage.test.ts
++++ b/src/main/ai/runtime/aiSdk/observers/__tests__/usage.test.ts
+@@ -1,4 +1,5 @@
+-import type { LanguageModelUsage } from 'ai'
++import { createOpenAI } from '@ai-sdk/openai'
++import { type LanguageModelUsage, streamText } from 'ai'
+ import { describe, expect, it } from 'vitest'
+ 
+ import type { CherryUIMessageChunk } from '@shared/data/types/message'
+@@ -45,6 +46,65 @@ function makeStep(usage: LanguageModelUsage) {
+ // ──────────────────────────────────────────────────────────────────────────────
+ 
+ describe('attachUsageObserver', () => {
++  it.each([
++    ['priority', 'fast'],
++    ['default', 'default'],
++    ['ultrafast', 'ultrafast'],
++    [undefined, null]
++  ])('reports the completed Responses service tier %s independently of the request', async (reported, expected) => {
++    const { agent, written } = makeFakeAgent()
++    attachUsageObserver(agent as any, true)
++    agent.fire('onStart')
++
++    const response = { id: 'resp_test', created_at: 1795046400, model: 'gpt-6.2-sol' }
++    const events = [
++      { type: 'response.created', response: { ...response, service_tier: 'fast' } },
++      { type: 'response.completed', response: { ...response, service_tier: reported } }
++    ]
++    const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
++    const openai = createOpenAI({
++      apiKey: 'sk-test',
++      fetch: async (_url, init) => {
++        expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'gpt-6.2-sol', service_tier: 'fast' })
++        return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
++      }
++    })
++
++    await streamText({
++      model: openai.responses('gpt-6.2-sol'),
++      prompt: 'Say OK',
++      providerOptions: { openai: { serviceTier: 'fast' } },
++      onStepFinish: (step) => agent.fire('onStepFinish', step)
++    }).consumeStream()
++
++    expect(written.at(-1)).toMatchObject({
++      type: 'message-metadata',
++      messageMetadata: { actualServiceTiers: [expected] }
++    })
++  })
++
++  it('retains differing actual tiers and missing metadata across tool-loop steps', () => {
++    const { agent, written } = makeFakeAgent()
++    attachUsageObserver(agent as any, true)
++    agent.fire('onStart')
++    for (const tier of ['priority', 'fast', 'default', undefined]) {
++      agent.fire('onStepFinish', {
++        usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
++        providerMetadata: { openai: { serviceTier: tier } }
++      })
++    }
++
++    expect(written.at(-1)).toMatchObject({
++      messageMetadata: { actualServiceTiers: ['fast', 'default', null] }
++    })
++
++    agent.fire('onStart')
++    agent.fire('onStepFinish', { usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } })
++    expect(written.at(-1)).toMatchObject({
++      messageMetadata: { actualServiceTiers: [null] }
++    })
++  })
++
+   it('keeps continuation billing totals separate from the persisted context anchor', () => {
+     const { agent, written } = makeFakeAgent()
+     attachUsageObserver(agent as any)
+diff --git a/src/main/ai/runtime/aiSdk/observers/usage.ts b/src/main/ai/runtime/aiSdk/observers/usage.ts
+index b0007c9..f0d457b 100644
+--- a/src/main/ai/runtime/aiSdk/observers/usage.ts
++++ b/src/main/ai/runtime/aiSdk/observers/usage.ts
+@@ -100,12 +100,14 @@ function usageToStats(total: LanguageModelUsage, contextTokens: number | undefin
+   }
+ }
+ 
+-export function attachUsageObserver(agent: Agent): void {
++export function attachUsageObserver(agent: Agent, observeServiceTier = false): void {
++  const actualServiceTiers = new Set<string | null>()
+   let total: LanguageModelUsage = ZERO_USAGE
+   let lastStepTotalTokens: number | undefined
+ 
+   agent.on('onStart', () => {
+     total = ZERO_USAGE
++    actualServiceTiers.clear()
+     lastStepTotalTokens = undefined
+   })
+ 
+@@ -117,10 +119,17 @@ export function attachUsageObserver(agent: Agent): void {
+     // (addTokenCounts(undefined, out) === out) — a bogus anchor that would suppress
+     // durable compaction — so leave it undefined and let estimateContext fall back to tokenx.
+     lastStepTotalTokens = getContextTokens(step.usage, step.providerMetadata)
++    if (observeServiceTier) {
++      const tier = step.providerMetadata?.openai?.serviceTier
++      actualServiceTiers.add(
++        tier === 'priority' ? 'fast' : typeof tier === 'string' && tier !== 'auto' && tier ? tier : null
++      )
++    }
+     agent.write({
+       type: 'message-metadata',
+       messageMetadata: {
+-        stats: usageToStats(total, lastStepTotalTokens)
++        stats: usageToStats(total, lastStepTotalTokens),
++        ...(observeServiceTier && { actualServiceTiers: [...actualServiceTiers] })
+       }
+     })
+   })
+diff --git a/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts b/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts
+index 9d901fe..0bfbaf9 100644
+--- a/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts
++++ b/src/main/ai/runtime/aiSdk/params/__tests__/buildAgentParams.test.ts
+@@ -340,6 +340,38 @@ describe('buildAgentParams provider resolution', () => {
+     })
+   })
+ 
++  it.each([
++    ['gpt-6.2-sol', 'openai-responses', 'standard', 'default'],
++    ['gpt-6.2-sol', 'openai-responses', 'fast', 'fast'],
++    ['gpt-6.2-sol', 'openai-responses', 'ultrafast', 'ultrafast'],
++    ['gpt-5.4', 'openai-responses', 'ultrafast', undefined],
++    ['gpt-6.2-sol', 'openai-chat-completions', 'ultrafast', undefined]
++  ] as const)('sends the selected tier for %s via %s (%s)', async (id, endpoint, tier, expected) => {
++    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('{}'))
++    resolveProviderAiSdkConfigMock.mockResolvedValue({
++      config: { providerId: 'openai', providerSettings: { fetch } },
++      credentialReceipt: { attribution: 'unknown' }
++    })
++    const provider = makeProvider({ id: 'openai', defaultChatEndpoint: endpoint })
++    const model = makeModel({ id: `openai::${id}`, providerId: 'openai', apiModelId: id, endpointTypes: [endpoint] })
++    const result = await buildAgentParams({
++      request: { conversation: CONVERSATION, serviceTier: tier },
++      signal: undefined,
++      provider,
++      model
++    })
++    await result.sdkConfig.providerSettings.fetch?.('https://api.openai.com/v1/responses', {
++      method: 'POST',
++      body: JSON.stringify({ model: id, stream: true, tools: [{ type: 'function', name: 'get_time' }] })
++    })
++    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({
++      model: id,
++      stream: true,
++      tools: [{ type: 'function', name: 'get_time' }],
++      ...(expected && { service_tier: expected })
++    })
++  })
++
+   it('maps Groq service tiers after assistant custom parameters and before call overrides', async () => {
+     resolveProviderAiSdkConfigMock.mockResolvedValue({
+       config: { providerId: 'groq', providerSettings: {} },
+diff --git a/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts b/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts
+index 1e9504a..42ca84c 100644
+--- a/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts
++++ b/src/main/ai/runtime/aiSdk/params/buildAgentParams.ts
+@@ -788,6 +788,7 @@ function buildAgentOptions(
+ 
+   return {
+     maxRetries: maxRetries ?? 0,
++    ...(serviceTierControl?.options.includes('ultrafast') && { observeServiceTier: true }),
+     ...(stopWhen && { stopWhen }),
+     ...(headers && { headers }),
+     ...(callOverrides?.toolChoice && { toolChoice: callOverrides.toolChoice }),
+diff --git a/src/main/ai/streamManager/listeners/__tests__/PersistenceListener.test.ts b/src/main/ai/streamManager/listeners/__tests__/PersistenceListener.test.ts
+index d046fc8..d672c39 100644
+--- a/src/main/ai/streamManager/listeners/__tests__/PersistenceListener.test.ts
++++ b/src/main/ai/streamManager/listeners/__tests__/PersistenceListener.test.ts
+@@ -413,22 +413,27 @@ describe('PersistenceListener + MessageServiceBackend — failed persist recover
+     expect(messageUpdateMock).toHaveBeenLastCalledWith('assistant-1', { status: 'error' })
+   })
+ 
+-  it('retains frozen turn options when finalizing the assistant placeholder', async () => {
++  it('persists actual service tiers independently of the frozen request', async () => {
+     const listener = new PersistenceListener({
+       topicId: 'topic-1',
+       backend: new MessageServiceBackend({
+         assistantMessageId: 'assistant-1',
+-        turnOptions: { reasoningEffort: 'high', serviceTier: 'flex', fastMode: true }
++        turnOptions: { reasoningEffort: 'high', serviceTier: 'ultrafast', fastMode: true }
+       }),
+       onPersistFailed: vi.fn()
+     })
+ 
+-    await listener.onDone({ finalMessage: makeFinalMessage(), status: 'success' })
++    const message = makeFinalMessage()
++    await listener.onDone({
++      finalMessage: { ...message, metadata: { ...message.metadata, actualServiceTiers: ['fast', null] } },
++      status: 'success'
++    })
+ 
+     expect(messageFinalizeMock).toHaveBeenCalledWith('assistant-1', {
+       data: {
+-        parts: makeFinalMessage().parts,
+-        turnOptions: { reasoningEffort: 'high', serviceTier: 'flex', fastMode: true }
++        parts: message.parts,
++        actualServiceTiers: ['fast', null],
++        turnOptions: { reasoningEffort: 'high', serviceTier: 'ultrafast', fastMode: true }
+       },
+       status: 'success',
+       runtimeStats: undefined
+diff --git a/src/main/ai/streamManager/persistence/backends/MessageServiceBackend.ts b/src/main/ai/streamManager/persistence/backends/MessageServiceBackend.ts
+index bda565f..57e2bbd 100644
+--- a/src/main/ai/streamManager/persistence/backends/MessageServiceBackend.ts
++++ b/src/main/ai/streamManager/persistence/backends/MessageServiceBackend.ts
+@@ -33,9 +33,11 @@ export class MessageServiceBackend implements PersistenceBackend {
+     // FileManager write is async); the tx then writes the envelope data and
+     // its tool_output file refs together.
+     const parts = await trimOversizedToolOutputs(finalMessage?.parts ?? [], this.opts.contextSettingsOverride)
++    const actualServiceTiers = finalMessage?.metadata?.actualServiceTiers
+     messageService.finalizeAssistantMessage(this.opts.assistantMessageId, {
+       data: {
+         parts,
++        ...(actualServiceTiers?.length ? { actualServiceTiers } : {}),
+         ...(this.opts.turnOptions ? { turnOptions: this.opts.turnOptions } : {})
+       },
+       status,
+diff --git a/src/main/data/services/ModelService.ts b/src/main/data/services/ModelService.ts
+index a060ff0..d5f9e21 100644
+--- a/src/main/data/services/ModelService.ts
++++ b/src/main/data/services/ModelService.ts
+@@ -731,7 +731,7 @@ class ModelService {
+       if (row.presetModelId) {
+         try {
+           const { providerModel, presetModel, registryOverride, reasoningProfile, serviceTierControl } =
+-            providerRegistryService.resolveModel(providerContext, row.modelId)
++            providerRegistryService.resolveModel(providerContext, row.modelId, row.endpointTypes)
+           if (providerModel) {
+             return { ...applyStoredModelState(applyStoredPresetDeltas(providerModel, row), row), presetModelId: null }
+           }
+@@ -765,7 +765,7 @@ class ModelService {
+       if (!modelId) return model
+       try {
+         const { providerModel, presetModel, registryOverride, reasoningProfile, serviceTierControl } =
+-          providerRegistryService.resolveModel(providerContext, modelId)
++          providerRegistryService.resolveModel(providerContext, modelId, row.endpointTypes)
+         if (providerModel) {
+           return { ...applyStoredModelState(applyStoredPresetDeltas(providerModel, row), row), presetModelId: null }
+         }
+diff --git a/src/main/data/services/ProviderRegistryService.ts b/src/main/data/services/ProviderRegistryService.ts
+index 22d9ddb..a4db722 100644
+--- a/src/main/data/services/ProviderRegistryService.ts
++++ b/src/main/data/services/ProviderRegistryService.ts
+@@ -66,6 +66,7 @@ import type {
+ } from '@shared/data/types/model'
+ import { createUniqueModelId, CURRENCY, ReasoningSummarySchema } from '@shared/data/types/model'
+ import type { EndpointConfig, Provider, ProviderWebsites } from '@shared/data/types/provider'
++import { getRawModelId } from '@shared/utils/model'
+ 
+ import { getDataService, registerDataService } from './dataServiceRegistry'
+ import { resolveRegistryPaths } from './utils/registryDataPaths'
+@@ -138,7 +139,30 @@ export interface ResolvedReasoningProfile {
+ export interface ResolvedServiceTierControl {
+   default: ServiceTierSelection
+   options: ServiceTierSelection[]
+-  wire: ServiceTierRequestControl['wire']
++  wire: Omit<ServiceTierRequestControl['wire'], 'values'> & { values: Partial<Record<ServiceTierSelection, string>> }
++}
++
++const openAiSolServiceTierControl: ResolvedServiceTierControl = {
++  default: 'standard',
++  options: ['standard', 'fast', 'ultrafast'],
++  wire: {
++    delivery: { type: 'request-body', key: 'service_tier' },
++    values: { standard: 'default', fast: 'fast', ultrafast: 'ultrafast' }
++  }
++}
++
++function resolveOpenAiSolServiceTierControl(
++  provider: ReasoningProviderContext,
++  modelId: string | undefined,
++  endpointType: EndpointType | undefined
++): ResolvedServiceTierControl | undefined {
++  if (modelId !== 'gpt-6.2-sol' || endpointType !== ENDPOINT_TYPE.OPENAI_RESPONSES) return undefined
++  const baseUrl = provider.endpointConfigs?.[endpointType]?.baseUrl
++  // An explicit endpoint takes precedence over the preset, including for a renamed or redirected provider.
++  const direct = baseUrl
++    ? /^https:\/\/api\.openai\.com(?:\/v1)?\/?$/i.test(baseUrl)
++    : provider.id === 'openai' && provider.presetProviderId !== null
++  return direct ? openAiSolServiceTierControl : undefined
+ }
+ 
+ type RuntimeServiceTierControl = Omit<ResolvedServiceTierControl, 'wire'>
+@@ -986,9 +1010,20 @@ class ProviderRegistryService {
+ 
+   private resolveServiceTierControlForModelData(
+     context: ReasoningProviderContext,
+-    registryOverride: ProtoProviderModelOverride | null
++    registryOverride: ProtoProviderModelOverride | null,
++    modelId = registryOverride?.apiModelId ?? registryOverride?.modelId,
++    modelEndpoints?: EndpointType[] | null
+   ): ResolvedServiceTierControl | undefined {
+     const profileProvider = this.findProfileProvider(context)
++    const solControl = resolveOpenAiSolServiceTierControl(
++      context,
++      modelId,
++      (modelEndpoints ?? registryOverride?.endpointTypes)?.[0] ??
++        context.defaultChatEndpoint ??
++        profileProvider?.defaultChatEndpoint ??
++        undefined
++    )
++    if (solControl) return solControl
+     const endpointType = resolveChatEndpointType(
+       registryOverride?.endpointTypes,
+       context.defaultChatEndpoint ?? profileProvider?.defaultChatEndpoint ?? undefined
+@@ -1067,6 +1102,9 @@ class ProviderRegistryService {
+     const effectiveEndpoint = endpointType ?? resolveChatEndpointType(model.endpointTypes, provider.defaultChatEndpoint)
+     if (!effectiveEndpoint) return undefined
+ 
++    const solControl = resolveOpenAiSolServiceTierControl(provider, getRawModelId(model), effectiveEndpoint)
++    if (solControl) return solControl
++
+     const endpointControl = profileProvider?.endpointConfigs?.[effectiveEndpoint]?.requestControls?.serviceTier
+     if (!endpointControl) return undefined
+ 
+@@ -1122,7 +1160,8 @@ class ProviderRegistryService {
+   /** Resolve registry metadata from explicit provider context without querying SQLite. */
+   resolveModel(
+     providerContext: ReasoningProviderContext,
+-    modelId: string
++    modelId: string,
++    modelEndpoints?: EndpointType[] | null
+   ): {
+     providerModel?: Model
+     presetModel: ProtoModelConfig | null
+@@ -1159,7 +1198,12 @@ class ProviderRegistryService {
+       presetModel,
+       registryOverride,
+       reasoningProfile: this.resolveProfileForModelData(providerContext, presetModel, registryOverride, modelId),
+-      serviceTierControl: this.resolveServiceTierControlForModelData(providerContext, registryOverride)
++      serviceTierControl: this.resolveServiceTierControlForModelData(
++        providerContext,
++        registryOverride,
++        modelId,
++        modelEndpoints
++      )
+     }
+   }
+ 
+diff --git a/src/main/data/services/__tests__/ProviderRegistryService.context.test.ts b/src/main/data/services/__tests__/ProviderRegistryService.context.test.ts
+index da3b4d9..f866f94 100644
+--- a/src/main/data/services/__tests__/ProviderRegistryService.context.test.ts
++++ b/src/main/data/services/__tests__/ProviderRegistryService.context.test.ts
+@@ -69,6 +69,35 @@ describe('ProviderRegistryService explicit provider context', () => {
+     expect(result.serviceTierControl).toBeUndefined()
+   })
+ 
++  it('offers three speed tiers for the OpenAI Sol Responses model, including when manually added', () => {
++    const context = { id: 'openai', presetProviderId: 'openai' }
++    const model = 'gpt-6.2-sol'
++
++    expect(providerRegistryService.resolveModel(context, model).serviceTierControl).toMatchObject({
++      default: 'standard',
++      options: ['standard', 'fast', 'ultrafast']
++    })
++    expect(
++      providerRegistryService.resolveModel(context, model, ['openai-chat-completions']).serviceTierControl
++    ).toBeUndefined()
++    expect(providerRegistryService.resolveModel({ ...context, id: 'relay' }, model).serviceTierControl).toBeUndefined()
++    expect(providerRegistryService.resolveModel(context, 'gpt-5.4').serviceTierControl).toBeUndefined()
++  })
++
++  it.each([
++    ['custom', 'https://api.openai.com/v1', true],
++    ['openai', 'https://relay.example/v1', false],
++    ['custom', 'https://api.openai.com.relay.example/v1', false]
++  ] as const)('gates Work tier controls by the resolved Responses endpoint (%s, %s)', (id, baseUrl, direct) => {
++    const context = {
++      id,
++      presetProviderId: id === 'openai' ? 'openai' : null,
++      endpointConfigs: { 'openai-responses': { baseUrl } }
++    }
++    const control = providerRegistryService.resolveModel(context, 'gpt-6.2-sol', ['openai-responses']).serviceTierControl
++    expect(control?.options.includes('ultrafast') ?? false).toBe(direct)
++  })
++
+   it('resolves caller-owned provider changes inside a transaction without falling back to global DB', () => {
+     vi.spyOn(application.get('DbService'), 'getDb').mockImplementation(() => {
+       throw new Error('Database is not initialized')
+diff --git a/src/main/features/apiGateway/__tests__/proxyStream.parse.test.ts b/src/main/features/apiGateway/__tests__/proxyStream.parse.test.ts
+index 8ecb691..98926ce 100644
+--- a/src/main/features/apiGateway/__tests__/proxyStream.parse.test.ts
++++ b/src/main/features/apiGateway/__tests__/proxyStream.parse.test.ts
+@@ -16,10 +16,12 @@ const {
+   mockListModels,
+   mockIsInternalRequest,
+   mockGetAgentSessionId,
++  mockLogInfo,
+   mockExtractStreamOptions,
+   mockExtractProviderOptions,
+   captured
+ } = vi.hoisted(() => ({
++  mockLogInfo: vi.fn(),
+   mockStreamPrompt: vi.fn(),
+   mockGetProvider: vi.fn(),
+   mockListModels: vi.fn(),
+@@ -63,7 +65,7 @@ vi.mock('@data/services/ModelService', () => ({
+   modelService: { list: mockListModels }
+ }))
+ vi.mock('@logger', () => ({
+-  loggerService: { withContext: vi.fn(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() })) }
++  loggerService: { withContext: vi.fn(() => ({ debug: vi.fn(), info: mockLogInfo, warn: vi.fn(), error: vi.fn() })) }
+ }))
+ vi.mock('../adapters', () => ({
+   MessageConverterFactory: {
+@@ -298,6 +300,25 @@ describe('internal requests without an Agent session', () => {
+ })
+ 
+ describe('internal Agent request selections', () => {
++  it('records the tier returned for the Work request even when it differs from the selected tier', async () => {
++    mockAvailableModel('p', 'gpt-6.2-sol')
++    mockIsInternalRequest.mockReturnValue(true)
++    mockGetAgentSessionId.mockReturnValue('work-session')
++    const response = processMessage({
++      params: { model: 'p:gpt-6.2-sol', messages: [] },
++      inputFormat: 'openai',
++      outputFormat: 'openai',
++      requestHeaders: new Headers({ 'x-cherry-service-tier': 'ultrafast' })
++    })
++    await vi.waitFor(() => expect(captured.opts?.serviceTier).toBe('ultrafast'))
++    await captured.opts!.listener!.onDone({ finalMessage: { metadata: { actualServiceTiers: ['default'] } } } as never)
++    expect((await response).status).toBe(200)
++    expect(mockLogInfo).toHaveBeenCalledWith(
++      'Work upstream service tier',
++      expect.objectContaining({ agentSessionId: 'work-session', selected: 'ultrafast', actualServiceTiers: ['default'] })
++    )
++  })
++
+   it.each([true, false])('accepts Cherry selections only with internal authentication: %s', async (trusted) => {
+     mockAvailableModel('p', 'm')
+     mockIsInternalRequest.mockReturnValue(trusted)
+diff --git a/src/main/features/apiGateway/proxyStream.ts b/src/main/features/apiGateway/proxyStream.ts
+index 0b50bfa..5a38237 100644
+--- a/src/main/features/apiGateway/proxyStream.ts
++++ b/src/main/features/apiGateway/proxyStream.ts
+@@ -87,6 +87,12 @@ export async function processMessage(config: MessageConfig): Promise<Response> {
+     target: endpoint.endpointType,
+     outputFormat
+   })
++  const recordActualServiceTier = (result: Parameters<StreamListener['onDone']>[0]) => {
++    const actualServiceTiers = result.finalMessage?.metadata?.actualServiceTiers
++    if (agentSessionId && actualServiceTiers?.length) {
++      logger.info('Work upstream service tier', { ...logContext, selected: turnOptions.serviceTier, actualServiceTiers })
++    }
++  }
+   const { onError, onComplete, signal } = config
+   const internal = config.requestHeaders
+     ? application.get('ApiGatewayService').isInternalRequest(config.requestHeaders)
+@@ -307,7 +313,10 @@ export async function processMessage(config: MessageConfig): Promise<Response> {
+               }
+             }
+           },
+-          onDone: (result) => sseListener.onDone(result),
++          onDone: (result) => {
++            recordActualServiceTier(result)
++            return sseListener.onDone(result)
++          },
+           onPaused: (result) => {
+             if (startupState === 'pending') {
+               fail(streamInterruptedError())
+@@ -411,7 +420,10 @@ export async function processMessage(config: MessageConfig): Promise<Response> {
+         aiStreamManager.abort(streamId, 'gateway adapter rejected upstream output')
+       }
+     },
+-    onDone: () => resolveDone(),
++    onDone: (result) => {
++      recordActualServiceTier(result)
++      resolveDone()
++    },
+     onPaused: () => {
+       // Pause = idle-timeout / abort, not a clean completion. If the client
+       // disconnected (`aborted`), the response is moot and `done` is already
+diff --git a/src/renderer/components/ModelSpeedControl.tsx b/src/renderer/components/ModelSpeedControl.tsx
+index 069e097..5673ee1 100644
+--- a/src/renderer/components/ModelSpeedControl.tsx
++++ b/src/renderer/components/ModelSpeedControl.tsx
+@@ -53,7 +53,8 @@ const SERVICE_TIER_LABEL_KEYS: Record<ServiceTierSelection, string> = {
+   standard: 'agent.speed.service_tier.standard',
+   auto: 'agent.speed.service_tier.auto',
+   fast: 'agent.speed.service_tier.fast',
+-  flex: 'agent.speed.service_tier.flex'
++  flex: 'agent.speed.service_tier.flex',
++  ultrafast: 'agent.speed.service_tier.ultrafast'
+ }
+ 
+ const WHEEL_STEP_THRESHOLD = 40
+@@ -188,6 +189,7 @@ export function ModelSpeedControl({
+   const supportsFast = onFastModeChange !== undefined && model.supportsFastMode === true
+   const serviceTierOptions = onServiceTierChange ? (model.requestControls?.serviceTier?.options ?? []) : []
+   const supportsServiceTier = serviceTierOptions.length > 0
++  const showTierInTrigger = serviceTierOptions.includes('ultrafast')
+   // Only endpoints whose wire carries a summary knob project these; the wire's own default is 'auto'.
+   const summaryOptions = onReasoningSummaryChange ? (model.reasoning?.summaryOptions ?? []) : []
+   const selectedSummary: ReasoningSummary = reasoningSummary ?? 'auto'
+@@ -237,7 +239,13 @@ export function ModelSpeedControl({
+           className="h-7 gap-1 rounded-md px-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:text-foreground dark:text-foreground dark:hover:text-foreground dark:focus-visible:text-foreground"
+           aria-label={t('agent.speed.title')}>
+           <Gauge size={14} className="shrink-0" />
+-          <span>{supportsReasoning ? effortLabel : supportsServiceTier ? serviceTierLabel : triggerLabel}</span>
++          <span>
++            {supportsServiceTier && (showTierInTrigger || !supportsReasoning)
++              ? serviceTierLabel
++              : supportsReasoning
++                ? effortLabel
++                : triggerLabel}
++          </span>
+           {supportsReasoning && fastMode && supportsFast ? <span>· {t('agent.speed.fast')}</span> : null}
+           <ChevronDown size={13} className="shrink-0 text-muted-foreground dark:text-current" />
+         </Button>
+diff --git a/src/renderer/components/__tests__/ModelSpeedControl.ui.test.tsx b/src/renderer/components/__tests__/ModelSpeedControl.ui.test.tsx
+index 1d79ba8..cdc74d2 100644
+--- a/src/renderer/components/__tests__/ModelSpeedControl.ui.test.tsx
++++ b/src/renderer/components/__tests__/ModelSpeedControl.ui.test.tsx
+@@ -376,6 +376,26 @@ describe('ModelSpeedControl service tiers', () => {
+     }
+   }
+ 
++  it('shows the selected OpenAI tier on the trigger alongside the reasoning controls', async () => {
++    const solModel: Model = {
++      ...codexModel,
++      id: 'openai::gpt-6.2-sol',
++      providerId: 'openai',
++      apiModelId: 'gpt-6.2-sol',
++      supportsFastMode: undefined,
++      requestControls: { serviceTier: { default: 'standard', options: ['standard', 'fast', 'ultrafast'] } }
++    }
++    render(<ControlledServiceTier model={solModel} initialTier="standard" />)
++
++    const trigger = screen.getByRole('button', { name: 'agent.speed.title' })
++    expect(trigger).toHaveTextContent('agent.speed.service_tier.standard')
++    expect(screen.getAllByRole('radio')).toHaveLength(3)
++    await userEvent.click(screen.getByRole('radio', { name: 'agent.speed.service_tier.fast' }))
++    expect(trigger).toHaveTextContent('agent.speed.service_tier.fast')
++    await userEvent.click(screen.getByRole('radio', { name: 'agent.speed.service_tier.ultrafast' }))
++    expect(trigger).toHaveTextContent('agent.speed.service_tier.ultrafast')
++  })
++
+   it('renders the four Groq tiers as an accessible vertical radio group and persists a selection', async () => {
+     render(<ControlledServiceTier model={groqModel} initialTier="auto" />)
+ 
+diff --git a/src/renderer/components/chat/messages/frame/MessageHeader.tsx b/src/renderer/components/chat/messages/frame/MessageHeader.tsx
+index c856398..2a8c829 100644
+--- a/src/renderer/components/chat/messages/frame/MessageHeader.tsx
++++ b/src/renderer/components/chat/messages/frame/MessageHeader.tsx
+@@ -136,6 +136,20 @@ const MessageHeader: FC<Props> = memo(
+ 
+     const isAssistantMessage = message.role === 'assistant'
+     const delivery = message.delivery
++    const actualTierLabel = message.actualServiceTiers?.length
++      ? t('agent.speed.service_tier.actual', {
++          tiers: message.actualServiceTiers
++            .map((tier) => {
++              if (tier === null) return t('common.unknown')
++              if (tier === 'default') return t('agent.speed.service_tier.standard')
++              if (tier === 'fast') return t('agent.speed.service_tier.fast')
++              if (tier === 'ultrafast') return t('agent.speed.service_tier.ultrafast')
++              if (tier === 'flex') return t('agent.speed.service_tier.flex')
++              return tier
++            })
++            .join(' / ')
++        })
++      : undefined
+     const hiddenContentHoverClass = isAssistantMessage
+       ? 'group-hover/header:opacity-100'
+       : 'group-hover/message:opacity-100'
+@@ -201,6 +215,13 @@ const MessageHeader: FC<Props> = memo(
+                 <span className="truncate">{displayModelName}</span>
+               </span>
+             )}
++            {isAssistantMessage && actualTierLabel && (
++              <Tooltip content={actualTierLabel}>
++                <span className="min-w-0 shrink-0 truncate text-foreground-tertiary text-xs leading-5">
++                  {actualTierLabel}
++                </span>
++              </Tooltip>
++            )}
+             {isGroupContextMessage && (
+               <Tooltip content={t('chat.message.useful.tip')}>
+                 <Sparkle className="shrink-0" fill="var(--primary)" strokeWidth={0} size={16} />
+diff --git a/src/renderer/components/chat/messages/frame/__tests__/MessageHeader.test.tsx b/src/renderer/components/chat/messages/frame/__tests__/MessageHeader.test.tsx
+index 2de15a4..e5cd322 100644
+--- a/src/renderer/components/chat/messages/frame/__tests__/MessageHeader.test.tsx
++++ b/src/renderer/components/chat/messages/frame/__tests__/MessageHeader.test.tsx
+@@ -80,9 +80,12 @@ vi.mock('../../MessageListProvider', () => ({
+ 
+ vi.mock('react-i18next', () => ({
+   useTranslation: () => ({
+-    t: (key: string, values?: { agent?: string; session?: string; round?: number }) => {
++    t: (key: string, values?: { agent?: string; session?: string; round?: number; tiers?: string }) => {
+       if (key === 'agent.session_delivery.from') return `From ${values?.agent} / ${values?.session}`
+       if (key === 'agent.session_turn_origin.goal_round') return `Goal round ${values?.round}`
++      if (key === 'agent.speed.service_tier.actual') return `Actual service tier · ${values?.tiers}`
++      if (key === 'agent.speed.service_tier.fast') return 'Fast'
++      if (key === 'common.unknown') return 'Unknown'
+       return key
+     }
+   })
+@@ -104,6 +107,12 @@ describe('MessageHeader', () => {
+     providerState.meta = {}
+   })
+ 
++  it('shows downgrades and unconfirmed tool steps using the reported service tiers', () => {
++    render(<MessageHeader message={createMessage('assistant', { actualServiceTiers: ['fast', null] })} />)
++
++    expect(screen.getByText('Actual service tier · Fast / Unknown')).toBeInTheDocument()
++  })
++
+   it('uses the snapshot image instead of the live avatar', async () => {
+     class LoadedImage {
+       complete = true
+diff --git a/src/renderer/components/chat/messages/types.ts b/src/renderer/components/chat/messages/types.ts
+index 521b57d..f9d5686 100644
+--- a/src/renderer/components/chat/messages/types.ts
++++ b/src/renderer/components/chat/messages/types.ts
+@@ -230,6 +230,7 @@ export interface MessageListItem {
+   messageSnapshot?: MessageSnapshot
+   siblingsGroupId?: number
+   isActiveBranch?: boolean
++  actualServiceTiers?: NonNullable<CherryUIMessage['metadata']>['actualServiceTiers']
+   stats?: MessageStats
+   delivery?: AgentSessionDelivery
+   turnOrigin?: AutonomousTurnOrigin
+diff --git a/src/renderer/components/chat/messages/utils/messageListItem.ts b/src/renderer/components/chat/messages/utils/messageListItem.ts
+index e367559..5d8ccea 100644
+--- a/src/renderer/components/chat/messages/utils/messageListItem.ts
++++ b/src/renderer/components/chat/messages/utils/messageListItem.ts
+@@ -58,6 +58,7 @@ export function toMessageListItem(message: CherryUIMessage, ctx: MessageListItem
+     siblingsGroupId: metadata.siblingsGroupId,
+     isActiveBranch: metadata.isActiveBranch,
+     stats: statsFromMetadata(message.metadata),
++    actualServiceTiers: metadata.actualServiceTiers,
+     delivery: metadata.delivery,
+     turnOrigin: metadata.turnOrigin
+   }
+diff --git a/src/renderer/components/composer/variants/AgentComposer.tsx b/src/renderer/components/composer/variants/AgentComposer.tsx
+index 1d732d8..fbc1f94 100644
+--- a/src/renderer/components/composer/variants/AgentComposer.tsx
++++ b/src/renderer/components/composer/variants/AgentComposer.tsx
+@@ -48,6 +48,7 @@ import {
+   openResourceEditDialog,
+   ResourceEditDialogEventHost
+ } from '@renderer/components/resourceCatalog/dialogs/ResourceEditDialogEventHost'
++import { usePersistCache } from '@renderer/data/hooks/useCache'
+ import { usePreference } from '@renderer/data/hooks/usePreference'
+ import { useUpdateAgent } from '@renderer/hooks/agent/useAgent'
+ import { useAgentModelFilter } from '@renderer/hooks/agent/useAgentModelFilter'
+@@ -620,7 +621,13 @@ const AgentComposerInner = ({
+   } | null>(null)
+   const serviceTierMutationVersionRef = useRef(0)
+   const activeServiceTierOverride = serviceTierOverride?.agentId === agent?.id ? serviceTierOverride : null
+-  const serviceTier = activeServiceTierOverride?.value ?? canonicalServiceTier
++  const [workServiceTiers, setWorkServiceTiers] = usePersistCache('ui.work.service_tiers')
++  const workTierKey = model?.requestControls?.serviceTier?.options.includes('ultrafast')
++    ? JSON.stringify([sessionId, model.id])
++    : undefined
++  const serviceTier = workTierKey
++    ? (workServiceTiers[workTierKey] ?? 'standard')
++    : (activeServiceTierOverride?.value ?? canonicalServiceTier)
+   const [fastMode, setFastMode] = useState(false)
+   const [selectedSkills, setSelectedSkills] = useState<LocalSkill[]>(() =>
+     getCachedSkillTokens(initialDraft.tokens).map(getSkillFromCachedToken)
+@@ -1181,6 +1188,10 @@ const AgentComposerInner = ({
+   )
+   const handleServiceTierChange = useCallback(
+     (tier: ServiceTierSelection) => {
++      if (workTierKey) {
++        setWorkServiceTiers((current) => ({ ...current, [workTierKey]: tier }))
++        return
++      }
+       if (!agent) return
+       const version = ++serviceTierMutationVersionRef.current
+       setServiceTierOverride({ agentId: agent.id, value: tier, version })
+@@ -1192,7 +1203,7 @@ const AgentComposerInner = ({
+         }
+       )
+     },
+-    [agent, updateAgent]
++    [agent, updateAgent, setWorkServiceTiers, workTierKey]
+   )
+ 
+   // File reconcile (prune + dedup) is owned by attachmentTool via the tools DI seam. Skill
+@@ -1403,7 +1414,8 @@ const AgentComposerInner = ({
+       setSelectedSkills(getCachedSkillTokens(nextDraftTokens).map(getSkillFromCachedToken))
+       restoreKnowledgeBaseSelection(getKnowledgeBaseIdsFromParts(item.payload.userMessageParts) ?? [])
+       handleReasoningEffortChange(item.payload.reasoningEffort ?? 'default')
+-      handleServiceTierChange(item.payload.serviceTier ?? 'standard')
++      if (!workTierKey && item.payload.serviceTier !== 'ultrafast')
++        handleServiceTierChange(item.payload.serviceTier ?? 'standard')
+       setFastMode(item.payload.fastMode === true)
+     },
+     [
+@@ -1413,7 +1425,8 @@ const AgentComposerInner = ({
+       resetHistoryIndex,
+       restoreKnowledgeBaseSelection,
+       setFiles,
+-      setText
++      setText,
++      workTierKey
+     ]
+   )
+ 
+@@ -1566,6 +1579,7 @@ const AgentComposerInner = ({
+   )
+ 
+   const controlSlots = renderControls({
++    sessionId,
+     agent,
+     model,
+     workspace,
+diff --git a/src/renderer/components/composer/variants/ChatComposer.tsx b/src/renderer/components/composer/variants/ChatComposer.tsx
+index 6cf6bfb..eb48e2a 100644
+--- a/src/renderer/components/composer/variants/ChatComposer.tsx
++++ b/src/renderer/components/composer/variants/ChatComposer.tsx
+@@ -36,7 +36,7 @@ import {
+ } from '@renderer/components/ModelSpeedControl'
+ import { type QuickPanelListItem, useOptionalQuickPanel } from '@renderer/components/QuickPanel'
+ import { ResourceEditDialogEventHost } from '@renderer/components/resourceCatalog/dialogs/ResourceEditDialogEventHost'
+-import { useCache } from '@renderer/data/hooks/useCache'
++import { useCache, usePersistCache } from '@renderer/data/hooks/useCache'
+ import { usePreference } from '@renderer/data/hooks/usePreference'
+ import { useChatWrite } from '@renderer/hooks/chat/ChatWriteContext'
+ import { useCommandHandler } from '@renderer/hooks/command'
+@@ -150,6 +150,7 @@ export interface ChatConversationControlsSnapshot {
+   mentionedModelSelectorValue: Model[]
+   lockedMentionedModels: Model[]
+   mentionedModelMultiSelectMode: boolean
++  renderModelSpeedControl?: (side: 'top' | 'bottom') => React.ReactNode
+   onModelSelect: (model: Model | undefined) => void
+   onMentionedModelsSelect: (models: Model[]) => void
+   onMentionedModelMultiSelectModeChange: (enabled: boolean) => void
+@@ -588,9 +589,10 @@ const ChatComposerInner = ({
+     version: number
+   } | null>(null)
+   const serviceTierMutationVersionRef = useRef(0)
+-  const serviceTier =
++  const assistantServiceTier =
+     serviceTierOverride?.assistantId === selectedAssistantId ? serviceTierOverride.value : canonicalServiceTier
+   const [fastMode, setFastMode] = useState(false)
++  const [chatServiceTiers, setChatServiceTiers] = usePersistCache('ui.chat.service_tiers')
+ 
+   // A local override only bridges the latest PATCH/revalidation window. Do
+   // not retire it on an intermediate refresh from an older mutation.
+@@ -794,15 +796,31 @@ const ChatComposerInner = ({
+   // snapshot so the next turn cannot fall back to stale assistant state.
+   const submittedMentionedModels =
+     assistant && useMentionedModelSelector ? mentionedModelSelectorValue : mentionedModels
+-  // Without an assistant, persistent request controls have no owner. Keep per-turn Fast available.
++  const usesChatServiceTier = effectiveSubmittedModel?.requestControls?.serviceTier?.options.includes('ultrafast')
++  const chatServiceTierKey =
++    usesChatServiceTier && effectiveSubmittedModel
++      ? JSON.stringify([streamScopeKey, effectiveSubmittedModel.id])
++      : undefined
++  const serviceTier = chatServiceTierKey ? (chatServiceTiers[chatServiceTierKey] ?? 'standard') : assistantServiceTier
++  // Without an assistant, only chat-owned controls and per-turn Fast are available.
+   const speedControlModel = useMemo(
+     () =>
+       effectiveSubmittedModel && !selectedAssistantId
+-        ? { ...effectiveSubmittedModel, reasoning: undefined, requestControls: undefined }
++        ? {
++            ...effectiveSubmittedModel,
++            reasoning: undefined,
++            requestControls: usesChatServiceTier ? effectiveSubmittedModel.requestControls : undefined
++          }
+         : effectiveSubmittedModel,
+-    [effectiveSubmittedModel, selectedAssistantId]
++    [effectiveSubmittedModel, selectedAssistantId, usesChatServiceTier]
+   )
+ 
++  const submittedServiceTier = speedControlModel
++    ? resolveSupportedServiceTier(speedControlModel, serviceTier)
++    : assistantId
++      ? assistantServiceTier
++      : 'standard'
++
+   useEffect(() => {
+     if (speedControlModel?.supportsFastMode !== true) setFastMode(false)
+   }, [speedControlModel?.supportsFastMode])
+@@ -847,6 +865,10 @@ const ChatComposerInner = ({
+   )
+   const handleServiceTierChange = useCallback(
+     (tier: ServiceTierSelection) => {
++      if (chatServiceTierKey) {
++        setChatServiceTiers((current) => ({ ...current, [chatServiceTierKey]: tier }))
++        return
++      }
+       if (!selectedAssistantId) return
+       const version = ++serviceTierMutationVersionRef.current
+       setServiceTierOverride({ assistantId: selectedAssistantId, value: tier, version })
+@@ -859,8 +881,37 @@ const ChatComposerInner = ({
+           logger.warn('Failed to persist service tier', { error })
+         })
+     },
+-    [selectedAssistantId, updateAssistantSettings]
++    [chatServiceTierKey, selectedAssistantId, setChatServiceTiers, updateAssistantSettings]
+   )
++  const reasoningSummary = assistant?.settings.reasoning_summary
++  const renderModelSpeedControl = useCallback(
++    (side: 'top' | 'bottom') =>
++      speedControlModel ? (
++        <ModelSpeedControl
++          model={speedControlModel}
++          reasoningEffort={reasoningEffort}
++          reasoningSummary={reasoningSummary}
++          serviceTier={serviceTier}
++          fastMode={fastMode}
++          onReasoningEffortChange={handleReasoningEffortChange}
++          onReasoningSummaryChange={handleReasoningSummaryChange}
++          onServiceTierChange={handleServiceTierChange}
++          onFastModeChange={setFastMode}
++          side={side}
++        />
++      ) : null,
++    [
++      fastMode,
++      handleReasoningEffortChange,
++      handleReasoningSummaryChange,
++      handleServiceTierChange,
++      reasoningEffort,
++      reasoningSummary,
++      serviceTier,
++      speedControlModel
++    ]
++  )
++  const modelSelectorSpeedControl = usesChatServiceTier ? renderModelSpeedControl : undefined
+   const conversationControlsSnapshot = useMemo<ChatConversationControlsSnapshot>(
+     () => ({
+       scopeKey,
+@@ -869,6 +920,7 @@ const ChatComposerInner = ({
+       mentionedModelSelectorValue,
+       lockedMentionedModels,
+       mentionedModelMultiSelectMode,
++      renderModelSpeedControl: modelSelectorSpeedControl,
+       onModelSelect: handleModelSelect,
+       onMentionedModelsSelect: handleMentionedModelsSelect,
+       onMentionedModelMultiSelectModeChange: handleMentionedModelMultiSelectModeChange,
+@@ -884,7 +936,8 @@ const ChatComposerInner = ({
+       mentionedModelSelectorValue,
+       mentionedModels,
+       supportsImageInput,
+-      scopeKey
++      scopeKey,
++      modelSelectorSpeedControl
+     ]
+   )
+   useLayoutEffect(() => {
+@@ -1407,12 +1460,7 @@ const ChatComposerInner = ({
+               : assistantId
+                 ? reasoningEffort
+                 : 'default',
+-          serviceTier:
+-            assistantId && speedControlModel
+-              ? resolveSupportedServiceTier(speedControlModel, serviceTier)
+-              : assistantId
+-                ? serviceTier
+-                : 'standard',
++          serviceTier: submittedServiceTier,
+           ...(fastMode && speedControlModel?.supportsFastMode === true ? { fastMode: true } : {}),
+           chatTarget
+         })
+@@ -1434,7 +1482,7 @@ const ChatComposerInner = ({
+       fastMode,
+       files,
+       reasoningEffort,
+-      serviceTier,
++      submittedServiceTier,
+       selectedKnowledgeBasesInScope,
+       speedControlModel,
+       submittedMentionedModels
+@@ -1536,7 +1584,12 @@ const ChatComposerInner = ({
+         restoreMentionedModelSelector()
+       }
+       handleReasoningEffortChange(item.payload.reasoningEffort ?? 'default')
+-      handleServiceTierChange(item.payload.serviceTier ?? 'standard')
++      if (
++        !usesChatServiceTier &&
++        !queuedModels.some((model) => model.requestControls?.serviceTier?.options.includes('ultrafast'))
++      ) {
++        handleServiceTierChange(item.payload.serviceTier ?? 'standard')
++      }
+       setFastMode(item.payload.fastMode === true)
+     },
+     [
+@@ -1550,7 +1603,8 @@ const ChatComposerInner = ({
+       restoreMentionedModelSelector,
+       selectMentionedModels,
+       setFiles,
+-      setText
++      setText,
++      usesChatServiceTier
+     ]
+   )
+ 
+@@ -1643,12 +1697,7 @@ const ChatComposerInner = ({
+                     : assistantId
+                       ? reasoningEffort
+                       : 'default',
+-                serviceTier:
+-                  assistantId && speedControlModel
+-                    ? resolveSupportedServiceTier(speedControlModel, serviceTier)
+-                    : assistantId
+-                      ? serviceTier
+-                      : 'standard',
++                serviceTier: submittedServiceTier,
+                 fastMode: fastMode && speedControlModel?.supportsFastMode === true
+               }
+           await chatWrite.forkAndResend(editingMessageForCurrentTopic.message.id, savedParts, editedTurnOptions)
+@@ -1681,7 +1730,7 @@ const ChatComposerInner = ({
+       isMentionedModelSelectorLocked,
+       reasoningDraft,
+       reasoningEffort,
+-      serviceTier,
++      submittedServiceTier,
+       restoreSavedDraft,
+       speedControlModel,
+       stopEditing,
+@@ -1835,6 +1884,7 @@ const ChatComposerInner = ({
+     topBarPortalAvailable,
+     topBarPortalIconOnly,
+     renderPersistentToolShortcuts,
++    renderModelSpeedControl: modelSelectorSpeedControl,
+     onAssistantChange: handleAssistantChange,
+     onModelSelect: handleModelSelect,
+     onMentionedModelsSelect: handleMentionedModelsSelect,
+@@ -1843,19 +1893,8 @@ const ChatComposerInner = ({
+   })
+   const sendAccessory: ComposerSurfaceProps['sendAccessory'] = (inputAdapter) => (
+     <>
+-      {speedControlModel ? (
+-        <ModelSpeedControl
+-          model={speedControlModel}
+-          reasoningEffort={reasoningEffort}
+-          reasoningSummary={assistant?.settings.reasoning_summary}
+-          serviceTier={serviceTier}
+-          fastMode={fastMode}
+-          onReasoningEffortChange={handleReasoningEffortChange}
+-          onReasoningSummaryChange={handleReasoningSummaryChange}
+-          onServiceTierChange={handleServiceTierChange}
+-          onFastModeChange={setFastMode}
+-        />
+-      ) : null}
++      {(!usesChatServiceTier || (externalContextControls && !onConversationControlsChange)) &&
++        renderModelSpeedControl('top')}
+       <ChatComposerContextUsage usage={contextUsage} />
+       <ComposerDictationButton inputAdapter={inputAdapter} />
+     </>
+diff --git a/src/renderer/components/composer/variants/__tests__/AgentComposer.test.tsx b/src/renderer/components/composer/variants/__tests__/AgentComposer.test.tsx
+index 4c5943e..d544267 100644
+--- a/src/renderer/components/composer/variants/__tests__/AgentComposer.test.tsx
++++ b/src/renderer/components/composer/variants/__tests__/AgentComposer.test.tsx
+@@ -114,7 +114,7 @@ const mocks = vi.hoisted(() => ({
+         serviceTier: string
+         fastMode: boolean
+         onReasoningEffortChange: (effort: string) => void
+-        onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex') => void
++        onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex' | 'ultrafast') => void
+         onFastModeChange: (enabled: boolean) => void
+       }
+     | undefined,
+@@ -512,7 +512,7 @@ vi.mock('@renderer/components/ModelSpeedControl', async (importOriginal) => {
+       serviceTier: string
+       fastMode: boolean
+       onReasoningEffortChange: (effort: string) => void
+-      onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex') => void
++      onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex' | 'ultrafast') => void
+       onFastModeChange: (enabled: boolean) => void
+     }) => {
+       mocks.speedControlProps = props
+@@ -1555,6 +1555,44 @@ describe('AgentComposer', () => {
+     )
+   })
+ 
++  it('remembers OpenAI speed for one work session and model after reopening', async () => {
++    const sol = {
++      ...model,
++      requestControls: { serviceTier: { default: 'standard', options: ['standard', 'fast', 'ultrafast'] } }
++    } satisfies Model
++    mocks.modelResult = sol
++    const open = (sessionId: string) =>
++      render(
++        <AgentComposer
++          agentId="agent-1"
++          sessionId={sessionId}
++          sendMessage={mocks.sendMessage}
++          stop={mocks.stop}
++          isStreaming={false}
++        />
++      )
++    const first = open('work-tier-first')
++    act(() => mocks.speedControlProps?.onServiceTierChange('ultrafast'))
++    expect(mocks.updateAgent).not.toHaveBeenCalled()
++    first.unmount()
++    const second = open('work-tier-second')
++    expect(mocks.speedControlProps?.serviceTier).toBe('standard')
++    second.unmount()
++    mocks.modelResult = { ...sol, id: 'openai::other-model' }
++    const other = open('work-tier-first')
++    expect(mocks.speedControlProps?.serviceTier).toBe('standard')
++    other.unmount()
++    mocks.modelResult = sol
++    open('work-tier-first')
++    await act(async () => {
++      await mocks.surfaceProps?.onSendDraft({ text: 'continue', tokens: [] })
++    })
++    expect(mocks.sendMessage).toHaveBeenCalledWith(
++      { text: 'continue' },
++      { body: expect.objectContaining({ serviceTier: 'ultrafast' }) }
++    )
++  })
++
+   it('updates the agent model from the inline model selector when model changes are allowed', () => {
+     render(
+       <AgentComposer
+diff --git a/src/renderer/components/composer/variants/__tests__/ChatComposer.test.tsx b/src/renderer/components/composer/variants/__tests__/ChatComposer.test.tsx
+index b71d73d..31e3cab 100644
+--- a/src/renderer/components/composer/variants/__tests__/ChatComposer.test.tsx
++++ b/src/renderer/components/composer/variants/__tests__/ChatComposer.test.tsx
+@@ -95,7 +95,7 @@ const mocks = vi.hoisted(() => ({
+         serviceTier: string
+         fastMode: boolean
+         onReasoningEffortChange: (effort: string) => void
+-        onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex') => void
++        onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex' | 'ultrafast') => void
+         onFastModeChange: (enabled: boolean) => void
+       }
+     | undefined
+@@ -336,7 +336,7 @@ vi.mock('@renderer/components/ModelSpeedControl', async (importOriginal) => {
+       serviceTier: string
+       fastMode: boolean
+       onReasoningEffortChange: (effort: string) => void
+-      onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex') => void
++      onServiceTierChange: (tier: 'standard' | 'auto' | 'fast' | 'flex' | 'ultrafast') => void
+       onFastModeChange: (enabled: boolean) => void
+     }) => {
+       mocks.speedControlProps = props
+@@ -1169,6 +1169,40 @@ describe('ChatComposer', () => {
+     expect(onSend).toHaveBeenCalledWith('use flex', expect.objectContaining({ serviceTier: 'flex' }))
+   })
+ 
++  it('remembers the selected OpenAI speed by conversation and model', async () => {
++    const solModel: Model = {
++      ...model,
++      id: 'openai::gpt-6.2-sol',
++      providerId: 'openai',
++      apiModelId: 'gpt-6.2-sol',
++      requestControls: { serviceTier: { default: 'standard', options: ['standard', 'fast', 'ultrafast'] } }
++    }
++    const onSend = vi.fn()
++    mocks.model = solModel
++    const first = render(<ChatComposer topic={topic} onSend={onSend} />)
++    expect(within(screen.getByTestId('composer-left-controls')).getByTestId('chat-speed-control')).toBeInTheDocument()
++    expect(within(screen.getByTestId('composer-send-accessory')).queryByTestId('chat-speed-control')).toBeNull()
++    act(() => mocks.speedControlProps?.onServiceTierChange('ultrafast'))
++    expect(mocks.updateAssistantSettings).not.toHaveBeenCalled()
++    first.unmount()
++
++    const other = render(<ChatComposer topic={{ ...topic, id: 'other-topic' }} onSend={onSend} />)
++    expect(mocks.speedControlProps?.serviceTier).toBe('standard')
++    other.unmount()
++
++    mocks.model = modelB
++    const otherModel = render(<ChatComposer topic={topic} onSend={onSend} />)
++    expect(mocks.speedControlProps?.model.requestControls?.serviceTier).toBeUndefined()
++    otherModel.unmount()
++
++    mocks.model = solModel
++    render(<ChatComposer topic={topic} onSend={onSend} />)
++    await act(async () => {
++      await mocks.surfaceProps?.onSendDraft({ text: 'continue', tokens: [] })
++    })
++    expect(onSend).toHaveBeenCalledWith('continue', expect.objectContaining({ serviceTier: 'ultrafast' }))
++  })
++
+   it('submits Fast for an eligible Codex model', async () => {
+     mocks.model = { ...model, providerId: 'openai-codex', supportsFastMode: true }
+     const onSend = vi.fn()
+diff --git a/src/renderer/components/composer/variants/agent/AgentConversationControls.tsx b/src/renderer/components/composer/variants/agent/AgentConversationControls.tsx
+index 351cd31..edb8dfe 100644
+--- a/src/renderer/components/composer/variants/agent/AgentConversationControls.tsx
++++ b/src/renderer/components/composer/variants/agent/AgentConversationControls.tsx
+@@ -9,12 +9,13 @@ import { type ModelSelectorFilter } from '@renderer/components/ModelSelector'
+ import { OpenTargetButton } from '@renderer/components/OpenTarget'
+ import { type ResourceEditDialogTarget } from '@renderer/components/resourceCatalog/dialogs/edit'
+ import { AgentSelector, WorkspaceSelector } from '@renderer/components/resourceCatalog/selectors'
++import { usePersistCache } from '@renderer/data/hooks/useCache'
+ import { useProviderDisplayName } from '@renderer/hooks/useProvider'
+ import { getProviderDisplayNameById } from '@renderer/utils/naming'
+ import { cn } from '@renderer/utils/style'
+ import type { AgentWorkspaceEntity } from '@shared/data/api/schemas/agentWorkspaces'
+ import type { AgentEntity } from '@shared/data/types/agent'
+-import type { Model } from '@shared/data/types/model'
++import type { Model, ServiceTierSelection } from '@shared/data/types/model'
+ 
+ import {
+   COMPOSER_BELOW_SELECTOR_BUTTON_CLASS,
+@@ -34,6 +35,7 @@ export type AgentConversationWorkspace = Pick<AgentWorkspaceEntity, 'type'> &
+   Partial<Pick<AgentWorkspaceEntity, 'id' | 'name' | 'path'>>
+ 
+ export interface AgentConversationControlsProps {
++  sessionId?: string
+   agent?: AgentEntity
+   model?: Model
+   workspace?: AgentConversationWorkspace | null
+@@ -351,11 +353,34 @@ function WorkspaceControl({
+   return <Tooltip content={workspaceWarning}>{selector}</Tooltip>
+ }
+ 
++function WorkTierSelector({ sessionId, model }: { sessionId: string; model: Model }) {
++  const { t } = useTranslation()
++  const [tiers, setTiers] = usePersistCache('ui.work.service_tiers')
++  const key = JSON.stringify([sessionId, model.id])
++  return (
++    <select
++      className="h-7 rounded-md bg-transparent px-1 text-muted-foreground text-xs hover:bg-accent"
++      aria-label={t('agent.speed.service_tier.label')}
++      value={tiers[key] ?? 'standard'}
++      onChange={(event) => {
++        const value = event.target.value as ServiceTierSelection
++        setTiers((current) => ({ ...current, [key]: value }))
++      }}>
++      <option value="standard">Standard</option>
++      <option value="fast">Fast</option>
++      <option value="ultrafast">Ultrafast</option>
++    </select>
++  )
++}
++
+ export function AgentConversationControls(props: AgentConversationControlsProps) {
+   return (
+     <>
+       <AgentControl {...props} />
+       <ModelControl {...props} />
++      {props.sessionId && props.model?.requestControls?.serviceTier?.options.includes('ultrafast') && (
++        <WorkTierSelector sessionId={props.sessionId} model={props.model} />
++      )}
+       <WorkspaceControl {...props} />
+     </>
+   )
+diff --git a/src/renderer/components/composer/variants/chat/ChatConversationControls.tsx b/src/renderer/components/composer/variants/chat/ChatConversationControls.tsx
+index 2f1c52f..6691719 100644
+--- a/src/renderer/components/composer/variants/chat/ChatConversationControls.tsx
++++ b/src/renderer/components/composer/variants/chat/ChatConversationControls.tsx
+@@ -1,5 +1,5 @@
+ import { Bot, ChevronDown } from 'lucide-react'
+-import { useCallback, useState } from 'react'
++import { type ReactNode, useCallback, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ 
+ import { Button, EmojiIcon } from '@cherrystudio/ui'
+@@ -38,6 +38,7 @@ export interface ChatConversationControlsProps {
+   shouldAutoSelectCreatedAssistant: boolean
+   assistantTriggerAction?: 'select' | 'edit'
+   side: 'top' | 'bottom'
++  renderModelSpeedControl?: (side: 'top' | 'bottom') => ReactNode
+   iconOnly?: boolean
+   onDialogCloseAutoFocus?: () => void
+   onAssistantChange: (assistantId: string | null) => void | Promise<void>
+@@ -63,6 +64,7 @@ export function ChatConversationControls({
+   shouldAutoSelectCreatedAssistant,
+   assistantTriggerAction = 'select',
+   side,
++  renderModelSpeedControl,
+   iconOnly = false,
+   onDialogCloseAutoFocus,
+   onAssistantChange,
+@@ -214,6 +216,7 @@ export function ChatConversationControls({
+           }
+         />
+       )}
++      {renderModelSpeedControl?.(side)}
+     </>
+   )
+ }
+diff --git a/src/renderer/i18n/locales/de-de.json b/src/renderer/i18n/locales/de-de.json
+index bb73db9..c9d5cdf 100644
+--- a/src/renderer/i18n/locales/de-de.json
++++ b/src/renderer/i18n/locales/de-de.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Schnell",
+   "agent.speed.faster": "Schneller",
+   "agent.speed.label": "Geschwindigkeit",
++  "agent.speed.service_tier.actual": "Tatsächliche Dienststufe · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automatisch",
+   "agent.speed.service_tier.fast": "Schnell",
+   "agent.speed.service_tier.flex": "Flexibel",
+   "agent.speed.service_tier.label": "Dienststufe",
+   "agent.speed.service_tier.standard": "Standard",
++  "agent.speed.service_tier.ultrafast": "Ultraschnell",
+   "agent.speed.smarter": "Intelligenter",
+   "agent.speed.summary.auto": "Automatisch",
+   "agent.speed.summary.concise": "Kompakt",
+diff --git a/src/renderer/i18n/locales/el-gr.json b/src/renderer/i18n/locales/el-gr.json
+index f8d4ccb..cc7fff8 100644
+--- a/src/renderer/i18n/locales/el-gr.json
++++ b/src/renderer/i18n/locales/el-gr.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Γρήγορα",
+   "agent.speed.faster": "Πιο γρήγορα",
+   "agent.speed.label": "Ταχύτητα",
++  "agent.speed.service_tier.actual": "Πραγματική βαθμίδα εξυπηρέτησης · {{tiers}}",
+   "agent.speed.service_tier.auto": "Αυτόματο",
+   "agent.speed.service_tier.fast": "Γρήγορο",
+   "agent.speed.service_tier.flex": "Ευέλικτο",
+   "agent.speed.service_tier.label": "Επίπεδο υπηρεσίας",
+   "agent.speed.service_tier.standard": "Τυπικό",
++  "agent.speed.service_tier.ultrafast": "Εξαιρετικά γρήγορο",
+   "agent.speed.smarter": "Εξυπνότερος",
+   "agent.speed.summary.auto": "Αυτόματο",
+   "agent.speed.summary.concise": "Συνοπτικό",
+diff --git a/src/renderer/i18n/locales/en-us.json b/src/renderer/i18n/locales/en-us.json
+index 546984e..360fee9 100644
+--- a/src/renderer/i18n/locales/en-us.json
++++ b/src/renderer/i18n/locales/en-us.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Fast",
+   "agent.speed.faster": "Faster",
+   "agent.speed.label": "Speed",
++  "agent.speed.service_tier.actual": "Actual service tier · {{tiers}}",
+   "agent.speed.service_tier.auto": "Auto",
+   "agent.speed.service_tier.fast": "Fast",
+   "agent.speed.service_tier.flex": "Flex",
+   "agent.speed.service_tier.label": "Service tier",
+   "agent.speed.service_tier.standard": "Standard",
++  "agent.speed.service_tier.ultrafast": "Ultrafast",
+   "agent.speed.smarter": "Smarter",
+   "agent.speed.summary.auto": "Auto",
+   "agent.speed.summary.concise": "Concise",
+diff --git a/src/renderer/i18n/locales/es-es.json b/src/renderer/i18n/locales/es-es.json
+index cf12606..c51d222 100644
+--- a/src/renderer/i18n/locales/es-es.json
++++ b/src/renderer/i18n/locales/es-es.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Rápido",
+   "agent.speed.faster": "Más rápido",
+   "agent.speed.label": "Velocidad",
++  "agent.speed.service_tier.actual": "Nivel de servicio real · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automático",
+   "agent.speed.service_tier.fast": "Rápido",
+   "agent.speed.service_tier.flex": "Flexible",
+   "agent.speed.service_tier.label": "Nivel de servicio",
+   "agent.speed.service_tier.standard": "Estándar",
++  "agent.speed.service_tier.ultrafast": "Ultrarrápido",
+   "agent.speed.smarter": "Más inteligente",
+   "agent.speed.summary.auto": "Automático",
+   "agent.speed.summary.concise": "Conciso",
+diff --git a/src/renderer/i18n/locales/fr-fr.json b/src/renderer/i18n/locales/fr-fr.json
+index 5f3cb83..500204e 100644
+--- a/src/renderer/i18n/locales/fr-fr.json
++++ b/src/renderer/i18n/locales/fr-fr.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Rapide",
+   "agent.speed.faster": "Plus rapide",
+   "agent.speed.label": "Vitesse",
++  "agent.speed.service_tier.actual": "Niveau de service effectif · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automatique",
+   "agent.speed.service_tier.fast": "Rapide",
+   "agent.speed.service_tier.flex": "Flexible",
+   "agent.speed.service_tier.label": "Niveau de service",
+   "agent.speed.service_tier.standard": "Standard",
++  "agent.speed.service_tier.ultrafast": "Ultrarapide",
+   "agent.speed.smarter": "Plus intelligent",
+   "agent.speed.summary.auto": "Automatique",
+   "agent.speed.summary.concise": "Concis",
+diff --git a/src/renderer/i18n/locales/it-it.json b/src/renderer/i18n/locales/it-it.json
+index ccfad22..198ba13 100644
+--- a/src/renderer/i18n/locales/it-it.json
++++ b/src/renderer/i18n/locales/it-it.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Rapido",
+   "agent.speed.faster": "Più rapido",
+   "agent.speed.label": "Velocità",
++  "agent.speed.service_tier.actual": "Livello di servizio effettivo · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automatico",
+   "agent.speed.service_tier.fast": "Rapido",
+   "agent.speed.service_tier.flex": "Flessibile",
+   "agent.speed.service_tier.label": "Livello di servizio",
+   "agent.speed.service_tier.standard": "Normale",
++  "agent.speed.service_tier.ultrafast": "Ultraveloce",
+   "agent.speed.smarter": "Più intelligente",
+   "agent.speed.summary.auto": "Automatico",
+   "agent.speed.summary.concise": "Conciso",
+diff --git a/src/renderer/i18n/locales/ja-jp.json b/src/renderer/i18n/locales/ja-jp.json
+index 84e3ae6..1227640 100644
+--- a/src/renderer/i18n/locales/ja-jp.json
++++ b/src/renderer/i18n/locales/ja-jp.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "速い",
+   "agent.speed.faster": "より速く",
+   "agent.speed.label": "スピード",
++  "agent.speed.service_tier.actual": "実際のサービスティア · {{tiers}}",
+   "agent.speed.service_tier.auto": "自動",
+   "agent.speed.service_tier.fast": "高速",
+   "agent.speed.service_tier.flex": "フレックス",
+   "agent.speed.service_tier.label": "サービス階層",
+   "agent.speed.service_tier.standard": "標準",
++  "agent.speed.service_tier.ultrafast": "超高速",
+   "agent.speed.smarter": "スマーター",
+   "agent.speed.summary.auto": "自動",
+   "agent.speed.summary.concise": "簡潔",
+diff --git a/src/renderer/i18n/locales/pl-pl.json b/src/renderer/i18n/locales/pl-pl.json
+index ad8903b..f932499 100644
+--- a/src/renderer/i18n/locales/pl-pl.json
++++ b/src/renderer/i18n/locales/pl-pl.json
+@@ -460,11 +460,13 @@
+   "agent.speed.fast": "Szybki",
+   "agent.speed.faster": "Szybszy",
+   "agent.speed.label": "Szybkość",
++  "agent.speed.service_tier.actual": "Rzeczywisty poziom usługi · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automatycznie",
+   "agent.speed.service_tier.fast": "Szybki",
+   "agent.speed.service_tier.flex": "Flex",
+   "agent.speed.service_tier.label": "Poziom usługi",
+   "agent.speed.service_tier.standard": "Standardowy",
++  "agent.speed.service_tier.ultrafast": "Ultraszybki",
+   "agent.speed.smarter": "Inteligentniejszy",
+   "agent.speed.summary.auto": "Automatycznie",
+   "agent.speed.summary.concise": "Zwięzłe",
+diff --git a/src/renderer/i18n/locales/pt-pt.json b/src/renderer/i18n/locales/pt-pt.json
+index db97f3d..029f332 100644
+--- a/src/renderer/i18n/locales/pt-pt.json
++++ b/src/renderer/i18n/locales/pt-pt.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Rápido",
+   "agent.speed.faster": "Mais rápido",
+   "agent.speed.label": "Velocidade",
++  "agent.speed.service_tier.actual": "Nível de serviço efetivo · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automático",
+   "agent.speed.service_tier.fast": "Rápido",
+   "agent.speed.service_tier.flex": "Flexível",
+   "agent.speed.service_tier.label": "Nível de serviço",
+   "agent.speed.service_tier.standard": "Padrão",
++  "agent.speed.service_tier.ultrafast": "Ultrarrápido",
+   "agent.speed.smarter": "Mais inteligente",
+   "agent.speed.summary.auto": "Automático",
+   "agent.speed.summary.concise": "Conciso",
+diff --git a/src/renderer/i18n/locales/ro-ro.json b/src/renderer/i18n/locales/ro-ro.json
+index f74c85e..4088d7d 100644
+--- a/src/renderer/i18n/locales/ro-ro.json
++++ b/src/renderer/i18n/locales/ro-ro.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Rapid",
+   "agent.speed.faster": "Mai rapid",
+   "agent.speed.label": "Viteză",
++  "agent.speed.service_tier.actual": "Nivel efectiv de serviciu · {{tiers}}",
+   "agent.speed.service_tier.auto": "Automat",
+   "agent.speed.service_tier.fast": "Rapid",
+   "agent.speed.service_tier.flex": "Flexibil",
+   "agent.speed.service_tier.label": "Nivel de serviciu",
+   "agent.speed.service_tier.standard": "Standard",
++  "agent.speed.service_tier.ultrafast": "Ultrarapid",
+   "agent.speed.smarter": "Mai inteligent",
+   "agent.speed.summary.auto": "Automat",
+   "agent.speed.summary.concise": "Concis",
+diff --git a/src/renderer/i18n/locales/ru-ru.json b/src/renderer/i18n/locales/ru-ru.json
+index 43eb2e8..83aa920 100644
+--- a/src/renderer/i18n/locales/ru-ru.json
++++ b/src/renderer/i18n/locales/ru-ru.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Быстро",
+   "agent.speed.faster": "Быстрее",
+   "agent.speed.label": "Скорость",
++  "agent.speed.service_tier.actual": "Фактический уровень обслуживания · {{tiers}}",
+   "agent.speed.service_tier.auto": "Авто",
+   "agent.speed.service_tier.fast": "Быстрый",
+   "agent.speed.service_tier.flex": "Гибкий",
+   "agent.speed.service_tier.label": "Уровень сервиса",
+   "agent.speed.service_tier.standard": "Стандартный",
++  "agent.speed.service_tier.ultrafast": "Сверхбыстрый",
+   "agent.speed.smarter": "Умнее",
+   "agent.speed.summary.auto": "Авто",
+   "agent.speed.summary.concise": "Кратко",
+diff --git a/src/renderer/i18n/locales/th-th.json b/src/renderer/i18n/locales/th-th.json
+index 3ef5ad4..0412e03 100644
+--- a/src/renderer/i18n/locales/th-th.json
++++ b/src/renderer/i18n/locales/th-th.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "เร็ว",
+   "agent.speed.faster": "เร็วขึ้น",
+   "agent.speed.label": "ความเร็ว",
++  "agent.speed.service_tier.actual": "ระดับบริการจริง · {{tiers}}",
+   "agent.speed.service_tier.auto": "อัตโนมัติ",
+   "agent.speed.service_tier.fast": "เร็ว",
+   "agent.speed.service_tier.flex": "ยืดหยุ่น",
+   "agent.speed.service_tier.label": "ระดับบริการ",
+   "agent.speed.service_tier.standard": "มาตรฐาน",
++  "agent.speed.service_tier.ultrafast": "เร็วพิเศษ",
+   "agent.speed.smarter": "อัจฉริยะขึ้น",
+   "agent.speed.summary.auto": "อัตโนมัติ",
+   "agent.speed.summary.concise": "สั้น",
+diff --git a/src/renderer/i18n/locales/tr-tr.json b/src/renderer/i18n/locales/tr-tr.json
+index da69709..536e333 100644
+--- a/src/renderer/i18n/locales/tr-tr.json
++++ b/src/renderer/i18n/locales/tr-tr.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Hızlı",
+   "agent.speed.faster": "Daha hızlı",
+   "agent.speed.label": "Hız",
++  "agent.speed.service_tier.actual": "Gerçek hizmet katmanı · {{tiers}}",
+   "agent.speed.service_tier.auto": "Otomatik",
+   "agent.speed.service_tier.fast": "Hızlı",
+   "agent.speed.service_tier.flex": "Esnek",
+   "agent.speed.service_tier.label": "Hizmet katmanı",
+   "agent.speed.service_tier.standard": "Standart",
++  "agent.speed.service_tier.ultrafast": "Ultra hızlı",
+   "agent.speed.smarter": "Daha akıllı",
+   "agent.speed.summary.auto": "Otomatik",
+   "agent.speed.summary.concise": "Kısa",
+diff --git a/src/renderer/i18n/locales/vi-vn.json b/src/renderer/i18n/locales/vi-vn.json
+index f217d52..e4ca1ff 100644
+--- a/src/renderer/i18n/locales/vi-vn.json
++++ b/src/renderer/i18n/locales/vi-vn.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "Nhanh",
+   "agent.speed.faster": "Nhanh hơn",
+   "agent.speed.label": "Tốc độ",
++  "agent.speed.service_tier.actual": "Cấp dịch vụ thực tế · {{tiers}}",
+   "agent.speed.service_tier.auto": "Tự động",
+   "agent.speed.service_tier.fast": "Nhanh",
+   "agent.speed.service_tier.flex": "Linh hoạt",
+   "agent.speed.service_tier.label": "Cấp dịch vụ",
+   "agent.speed.service_tier.standard": "Tiêu chuẩn",
++  "agent.speed.service_tier.ultrafast": "Siêu nhanh",
+   "agent.speed.smarter": "Thông minh hơn",
+   "agent.speed.summary.auto": "Tự động",
+   "agent.speed.summary.concise": "Ngắn gọn",
+diff --git a/src/renderer/i18n/locales/zh-cn.json b/src/renderer/i18n/locales/zh-cn.json
+index 2da5ad0..ab47bc1 100644
+--- a/src/renderer/i18n/locales/zh-cn.json
++++ b/src/renderer/i18n/locales/zh-cn.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "快速",
+   "agent.speed.faster": "更快",
+   "agent.speed.label": "速度",
++  "agent.speed.service_tier.actual": "实际服务档位 · {{tiers}}",
+   "agent.speed.service_tier.auto": "自动",
+   "agent.speed.service_tier.fast": "快速",
+   "agent.speed.service_tier.flex": "弹性",
+   "agent.speed.service_tier.label": "服务档位",
+   "agent.speed.service_tier.standard": "标准",
++  "agent.speed.service_tier.ultrafast": "极速",
+   "agent.speed.smarter": "更智能",
+   "agent.speed.summary.auto": "自动",
+   "agent.speed.summary.concise": "简洁",
+diff --git a/src/renderer/i18n/locales/zh-tw.json b/src/renderer/i18n/locales/zh-tw.json
+index 7423353..3713bd5 100644
+--- a/src/renderer/i18n/locales/zh-tw.json
++++ b/src/renderer/i18n/locales/zh-tw.json
+@@ -446,11 +446,13 @@
+   "agent.speed.fast": "快速",
+   "agent.speed.faster": "更快",
+   "agent.speed.label": "速度",
++  "agent.speed.service_tier.actual": "實際服務級別 · {{tiers}}",
+   "agent.speed.service_tier.auto": "自動",
+   "agent.speed.service_tier.fast": "快速",
+   "agent.speed.service_tier.flex": "彈性",
+   "agent.speed.service_tier.label": "服務檔位",
+   "agent.speed.service_tier.standard": "標準",
++  "agent.speed.service_tier.ultrafast": "極速",
+   "agent.speed.smarter": "更聰明",
+   "agent.speed.summary.auto": "自動",
+   "agent.speed.summary.concise": "簡潔",
+diff --git a/src/renderer/pages/agents/AgentChat.tsx b/src/renderer/pages/agents/AgentChat.tsx
+index 9a2e05c..aadddf1 100644
+--- a/src/renderer/pages/agents/AgentChat.tsx
++++ b/src/renderer/pages/agents/AgentChat.tsx
+@@ -450,6 +450,7 @@ const AgentChat = ({
+           activeAgent ? (
+             <AgentTopBarControls
+               agent={activeAgent}
++              sessionId={sessionSnapshot.id}
+               model={activeModel}
+               workspace={sessionSnapshot.workspace}
+               workspaceId={sessionSnapshot.workspace?.type === 'system' ? null : sessionSnapshot.workspaceId}
+diff --git a/src/renderer/pages/home/Chat.tsx b/src/renderer/pages/home/Chat.tsx
+index b2b5406..610e476 100644
+--- a/src/renderer/pages/home/Chat.tsx
++++ b/src/renderer/pages/home/Chat.tsx
+@@ -294,6 +294,7 @@ const Chat: FC<Props> = (props) => {
+                     activeConversationControlsSnapshot?.mentionedModelMultiSelectMode ?? false
+                   }
+                   selectModelLabel={assistantContext.isModelPending ? t('common.loading') : t('button.select_model')}
++                  renderModelSpeedControl={activeConversationControlsSnapshot?.renderModelSpeedControl}
+                   useMentionedModelSelector
+                   shouldAutoSelectCreatedAssistant={false}
+                   assistantTriggerAction={topicDisplayMode === 'assistant' ? 'edit' : 'select'}
+diff --git a/src/renderer/utils/message/__tests__/messageProjection.test.ts b/src/renderer/utils/message/__tests__/messageProjection.test.ts
+index 619eb46..531beb7 100644
+--- a/src/renderer/utils/message/__tests__/messageProjection.test.ts
++++ b/src/renderer/utils/message/__tests__/messageProjection.test.ts
+@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
+ import { sharedMessageToUIMessage } from '../messageProjection'
+ 
+ describe('sharedMessageToUIMessage', () => {
+-  it('projects persisted retry settings into UI metadata', () => {
++  it('keeps the actual service tiers separate from persisted retry settings', () => {
+     const message = sharedMessageToUIMessage({
+       id: 'assistant-1',
+       topicId: 'topic-1',
+@@ -12,7 +12,8 @@ describe('sharedMessageToUIMessage', () => {
+       data: {
+         parts: [],
+         modelSelection: 'explicit',
+-        turnOptions: { reasoningEffort: 'high', fastMode: true }
++        turnOptions: { reasoningEffort: 'high', fastMode: true, serviceTier: 'ultrafast' },
++        actualServiceTiers: ['fast', 'default', null]
+       },
+       searchableText: '',
+       status: 'success',
+@@ -24,7 +25,8 @@ describe('sharedMessageToUIMessage', () => {
+       updatedAt: '2026-01-01T00:00:00.000Z'
+     })
+ 
+-    expect(message.metadata?.turnOptions).toEqual({ reasoningEffort: 'high', fastMode: true })
++    expect(message.metadata?.turnOptions).toEqual({ reasoningEffort: 'high', fastMode: true, serviceTier: 'ultrafast' })
++    expect(message.metadata?.actualServiceTiers).toEqual(['fast', 'default', null])
+     expect(message.metadata?.modelSelection).toBe('explicit')
+   })
+ })
+diff --git a/src/renderer/utils/message/messageProjection.ts b/src/renderer/utils/message/messageProjection.ts
+index 5230c32..4c0f49e 100644
+--- a/src/renderer/utils/message/messageProjection.ts
++++ b/src/renderer/utils/message/messageProjection.ts
+@@ -20,6 +20,7 @@ export function sharedMessageToUIMessage(shared: SharedMessage): CherryUIMessage
+       messageSnapshot: shared.messageSnapshot ?? undefined,
+       status: shared.status,
+       turnOptions: shared.data.turnOptions,
++      actualServiceTiers: shared.data.actualServiceTiers,
+       createdAt: shared.createdAt,
+       stats: shared.stats ?? undefined,
+       ...(shared.stats?.totalTokens ? { totalTokens: shared.stats.totalTokens } : {})
+diff --git a/src/shared/data/cache/cacheSchemas.ts b/src/shared/data/cache/cacheSchemas.ts
+index 95552ba..c89da54 100644
+--- a/src/shared/data/cache/cacheSchemas.ts
++++ b/src/shared/data/cache/cacheSchemas.ts
+@@ -4,7 +4,7 @@ import type { LocalModelStatusSnapshots } from '@shared/data/presets/localModel'
+ import type { ChannelStatus } from '@shared/data/types/channel'
+ import type { FileProcessingTask } from '@shared/data/types/fileProcessing'
+ import type { MiniAppRegion, TransientMiniApp } from '@shared/data/types/miniApp'
+-import type { Currency } from '@shared/data/types/model'
++import type { Currency, ServiceTierSelection } from '@shared/data/types/model'
+ import type { CherryCloudPlanModel } from '@shared/ipc/schemas/cherryCloud'
+ import type { AutoBackupEvent, AutoBackupType } from '@shared/types/backup'
+ import type { AbsoluteFilePath } from '@shared/types/file'
+@@ -457,6 +457,8 @@ export type RendererPersistCacheSchema = {
+   'ui.composer.input_history': string[]
+   'ui.chat.last_used_assistant_id': string | null
+   'ui.chat.last_used_topic_id': string | null
++  'ui.work.service_tiers': Record<string, ServiceTierSelection>
++  'ui.chat.service_tiers': Record<string, ServiceTierSelection>
+   // Per-surface classic-layout right-pane override. Null delegates to the page's position-derived
+   // default; booleans preserve an explicit user choice across page re-entry.
+   'ui.chat.right_pane_open_override': boolean | null
+@@ -533,6 +535,8 @@ export const DefaultRendererPersistCache: RendererPersistCacheSchema = {
+   'ui.composer.input_history': [],
+   'ui.chat.last_used_assistant_id': null,
+   'ui.chat.last_used_topic_id': null,
++  'ui.chat.service_tiers': {},
++  'ui.work.service_tiers': {},
+   'ui.chat.right_pane_open_override': null,
+   'ui.assistant.entity_rail.expansion': [],
+   'ui.topic.expansion.time': [],
+diff --git a/src/shared/data/types/message.ts b/src/shared/data/types/message.ts
+index b6f911e..bcc0d2f 100644
+--- a/src/shared/data/types/message.ts
++++ b/src/shared/data/types/message.ts
+@@ -161,6 +161,8 @@ export interface MessageData {
+   modelSelection?: 'default' | 'explicit'
+   /** Main-authoritative request controls for resuming this assistant turn. */
+   turnOptions?: AssistantTurnOptions
++  /** Distinct service tiers reported by the API across tool-loop steps. Null marks a step with no reported tier. */
++  actualServiceTiers?: (string | null)[]
+ }
+ 
+ // ── Cherry-specific UI message types ────────────────────────────────
+@@ -200,6 +202,7 @@ export interface CherryUIMessageMetadata {
+   status?: MessageStatus
+   /** Main-authoritative request controls frozen with the persisted assistant row. */
+   turnOptions?: AssistantTurnOptions
++  actualServiceTiers?: MessageData['actualServiceTiers']
+   /**
+    * Whether this message is on the currently-active branch of the topic tree. Seeded `true` on
+    * locally-reserved skeletons (the row being created is the active leaf). The full branch-tree
+@@ -412,6 +415,13 @@ export const MessageDataSchema = z.custom<MessageData>((value) => {
+   const v = value as MessageData
+   if (v.parts !== undefined && !Array.isArray(v.parts)) return false
+   if (v.modelSelection !== undefined && v.modelSelection !== 'default' && v.modelSelection !== 'explicit') return false
++  if (
++    v.actualServiceTiers !== undefined &&
++    (!Array.isArray(v.actualServiceTiers) ||
++      !v.actualServiceTiers.every((tier) => tier === null || typeof tier === 'string'))
++  ) {
++    return false
++  }
+   if (v.turnOptions !== undefined) {
+     if (typeof v.turnOptions !== 'object' || v.turnOptions === null || Array.isArray(v.turnOptions)) return false
+     if (
+diff --git a/src/shared/data/types/model.ts b/src/shared/data/types/model.ts
+index c97ad95..76e8746 100644
+--- a/src/shared/data/types/model.ts
++++ b/src/shared/data/types/model.ts
+@@ -94,7 +94,7 @@ const ReasoningEffortSchema = z.enum(objectValues(REASONING_EFFORT))
+ export const ReasoningSummarySchema = z.enum(['auto', 'concise', 'detailed'])
+ export type ReasoningSummary = z.infer<typeof ReasoningSummarySchema>
+ 
+-export const ServiceTierSelectionSchema = z.enum(['standard', 'auto', 'fast', 'flex'])
++export const ServiceTierSelectionSchema = z.enum(['standard', 'auto', 'fast', 'flex', 'ultrafast'])
+ export type ServiceTierSelection = z.infer<typeof ServiceTierSelectionSchema>
+ 
+ /** Common reasoning fields shared across all reasoning type variants */
