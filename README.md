@@ -4,7 +4,14 @@
 
 订阅权限与端点决定实际可用档位。选择某个档位会向提供方发送该请求。以提供方返回的档位为准。
 
-## 应用补丁
+## Cherry Studio 2.2.5（macOS）
+
+2.2.5 的三档速度已随 Orchestrator 补丁发布。安装后，单模型也能切换档位。下载页面提供可直接运行的安装包，速度相关的界面和请求处理代码可分别复用。
+
+- [下载 2.2.5 安装包](https://github.com/ljhx33/cherry-studio-orchestrator-patch/releases/latest)
+- v0.3.3 对应的源码：[档位界面](https://github.com/ljhx33/cherry-studio-orchestrator-patch/blob/v0.3.3/speed_ui.py) 和 [请求处理](https://github.com/ljhx33/cherry-studio-orchestrator-patch/blob/v0.3.3/speed_backend.py)
+
+## 为 2.2.2 和 2.2.3 应用源码补丁
 
 以 2.2.3 为例。2.2.2 请把下面的标签改为 `v2.2.2`。
 
